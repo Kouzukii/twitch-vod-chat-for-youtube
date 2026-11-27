@@ -58,7 +58,7 @@
 #tcs-overlay.tcs-settings-collapsed #tcs-chat{border-radius:8px;}
 #tcs-overlay.tcs-hide-scrollbar #tcs-chat{scrollbar-width:none;}
 #tcs-overlay.tcs-hide-scrollbar #tcs-chat::-webkit-scrollbar{width:0;height:0;display:none;}
-.tcs-msg{margin:0 0 2px;padding:4px 5px;border-radius:3px;word-break:break-word;line-height:1.42;transition:none}
+.tcs-msg{margin:0 0 2px;padding:4px 5px;border-radius:3px;word-break:break-word;line-height:1.42;transition:none;contain:layout paint style}
 #tcs-overlay:not(.tcs-purple-messages) .tcs-msg.tcs-alt{background:transparent}
 .tcs-time{color:#ffffff;font-size:10px;margin-right:4px;cursor:pointer}
 .tcs-hide-timestamps .tcs-time{display:none}

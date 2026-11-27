@@ -29,7 +29,6 @@
     lastRenderedTo: -1,
     chatFileHandle: null,
     extEmotes: new Map(),
-    extEmoteRegex: null,
     extEmotesReady: false,
     extEmotesLoading: false,
     extChannelId: '',
@@ -470,6 +469,7 @@
     $('tcs-collapsed-close').addEventListener('click', () => setChatVisibility(false));
     $('tcs-settings-toggle').addEventListener('click', () => setSettingsCollapsed(false));
 
+    bindChatDelegates($('tcs-chat'));
     makeDraggable(overlay, $('tcs-head'));
     makeDraggable(overlay, $('tcs-settings-drag-handle'));
     makeResizable(overlay);
@@ -781,7 +781,6 @@ function getSavedOffsetFromText(text) {
     STATE.streamParser = null;
     STATE.chatFileName = fileName || '';
     STATE.extEmotes = new Map();
-    STATE.extEmoteRegex = null;
     STATE.extEmotesReady = false;
     STATE.extEmotesLoading = false;
     STATE.extChannelId = '';
@@ -988,7 +987,7 @@ function getSavedOffsetFromText(text) {
     };
   }
 
-  function rebuildTwitchTimes() {
+  function rebuildTwitchTimes(needsSort = true) {
     if (!STATE.comments.length) {
       STATE.times = new Float64Array(0);
       STATE.twitchMinTime = Infinity;
@@ -999,7 +998,7 @@ function getSavedOffsetFromText(text) {
     // Cursor pages normally arrive in time order, but offset-based fetches can
     // overlap or arrive out of order. Keep one sorted array so the existing
     // binary-search renderer can use the same data structure as JSON chat.
-    STATE.comments.sort((a, b) => a.t - b.t);
+    if (needsSort) STATE.comments.sort((a, b) => a.t - b.t);
     STATE.times = new Float64Array(STATE.comments.length);
     for (let i = 0; i < STATE.comments.length; i++) {
       STATE.times[i] = STATE.comments[i].t;
@@ -1010,20 +1009,29 @@ function getSavedOffsetFromText(text) {
 
   function mergeTwitchResult(result) {
     let added = 0;
+    // STATE.comments is kept sorted, so its last element is the current max.
+    // Pages that only append newer comments in order (the normal forward
+    // fetch) don't need a full re-sort.
+    let lastT = STATE.comments.length ? STATE.comments[STATE.comments.length - 1].t : -Infinity;
+    let needsSort = false;
     for (const comment of result.comments || []) {
       if (STATE.twitchCommentIds.has(comment.id)) continue;
       STATE.twitchCommentIds.add(comment.id);
       STATE.comments.push(comment);
+      if (comment.t < lastT) needsSort = true;
+      lastT = comment.t;
       added++;
     }
     if (result.channelId && !STATE.firstChannelId) {
       STATE.firstChannelId = result.channelId;
       loadExternalEmotes().catch(err => console.debug('Third-party emote load failed:', err));
     }
-    rebuildTwitchTimes();
-    STATE.lastRenderedFrom = -1;
-    STATE.lastRenderedTo = -1;
-    render(true);
+    if (added) {
+      rebuildTwitchTimes(needsSort);
+      STATE.lastRenderedFrom = -1;
+      STATE.lastRenderedTo = -1;
+      render(true);
+    }
     return added;
   }
 
@@ -1601,7 +1609,6 @@ function getSavedOffsetFromText(text) {
     STATE.extEmotesReady = false;
     STATE.extEmotesLoading = false;
     STATE.extChannelId = '';
-    STATE.extEmoteRegex = null;
     STATE.firstChannelId = '';
     STATE.twitchMode = false;
     STATE.twitchVodId = '';
@@ -1650,6 +1657,29 @@ function getSavedOffsetFromText(text) {
     return v && Number.isFinite(v.currentTime) ? v.currentTime : 0;
   }
 
+  // Maximum number of chat rows kept in the DOM.
+  const MAX_RENDERED_ROWS = 220;
+
+  // Rows currently in #tcs-chat, in display order: [{c, el, alt}].
+  // Rendering is incremental: when new messages arrive, only the new rows
+  // are created and the oldest rows are removed. Existing rows (and their
+  // already-decoded emote images) are never rebuilt unless something that
+  // affects their content changes (tracked by STATE.renderGeneration).
+  STATE.renderedRows = [];
+  STATE.renderGeneration = 0;
+  const rowComment = new WeakMap();
+
+  function invalidateRenderedRows() {
+    STATE.renderGeneration++;
+    STATE.renderedRows = [];
+  }
+
+  function setRowAlt(row, alt) {
+    if (row.alt === alt) return;
+    row.alt = alt;
+    row.el.classList.toggle('tcs-alt', alt);
+  }
+
   function render(force = false) {
     if (!STATE.comments.length) return;
     const video = STATE.currentVideo || findVideo();
@@ -1668,57 +1698,122 @@ function getSavedOffsetFromText(text) {
     STATE.lastRenderedFrom = from;
     STATE.lastRenderedTo = to;
 
-    const recentFrom = Math.max(from, to - 220);
+    const recentFrom = Math.max(from, to - MAX_RENDERED_ROWS);
     const box = $('tcs-chat');
+    if (!box) return;
     const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-    const frag = document.createDocumentFragment();
-
-    for (let i = recentFrom; i < to; i++) {
-      frag.appendChild(renderComment(STATE.comments[i], i % 2 === 1));
-    }
 
     if (to <= recentFrom) {
       const empty = document.createElement('div');
       empty.className = 'tcs-system';
       empty.textContent = target < (STATE.times[0] || 0) ? tr('statusNoChatYet') : tr('statusNoChatWindow');
-      frag.appendChild(empty);
+      STATE.renderedRows = [];
+      box.replaceChildren(empty);
+      return;
     }
 
-    box.replaceChildren(frag);
-    applyPurpleMessageOpacity($('tcs-overlay'));
+    if (!updateRowsIncrementally(box, recentFrom, to)) rebuildRows(box, recentFrom, to);
     if (wasNearBottom) box.scrollTop = box.scrollHeight;
   }
 
-  function applyPurpleMessageOpacity(overlay, opacity = Math.max(0, Math.min(1, STATE.opacity / 100))) {
-    if (!overlay) return;
-    const enabled = STATE.purpleMessages;
-    const purpleAlpha = (0.28 * opacity).toFixed(3);
+  // Fast path: the DOM still holds exactly STATE.renderedRows and the new
+  // range is the old one shifted forward (the normal playback case). Drop
+  // rows that scrolled out of the window and append only the new ones.
+  function updateRowsIncrementally(box, recentFrom, to) {
+    const rows = STATE.renderedRows;
+    const comments = STATE.comments;
+    if (!rows.length || rows.gen !== STATE.renderGeneration) return false;
+    if (box.childElementCount !== rows.length
+      || box.firstElementChild !== rows[0].el
+      || box.lastElementChild !== rows[rows.length - 1].el) return false;
+
+    const first = comments[recentFrom];
+    let k = 0;
+    while (k < rows.length && rows[k].c !== first) k++;
+    if (k === rows.length) return false;
+
+    const kept = rows.length - k;
+    if (kept > to - recentFrom) return false;
+    for (let j = 0; j < kept; j++) {
+      if (rows[k + j].c !== comments[recentFrom + j]) return false;
+    }
+
+    for (let j = 0; j < k; j++) rows[j].el.remove();
+    const next = k ? rows.slice(k) : rows;
+    next.gen = STATE.renderGeneration;
+
+    if (recentFrom + kept < to) {
+      const frag = document.createDocumentFragment();
+      let alt = !next[next.length - 1].alt;
+      for (let i = recentFrom + kept; i < to; i++) {
+        const c = comments[i];
+        const el = renderComment(c, alt);
+        next.push({c, el, alt});
+        frag.appendChild(el);
+        alt = !alt;
+      }
+      box.appendChild(frag);
+    }
+    STATE.renderedRows = next;
+    return true;
+  }
+
+  // Slow path (seek, offset change, out-of-order Twitch merge, emotes
+  // finished loading): rebuild the row list, but still reuse any row element
+  // that is already rendered for the same comment.
+  function rebuildRows(box, recentFrom, to) {
+    const reuse = new Map();
+    if (STATE.renderedRows.gen === STATE.renderGeneration) {
+      for (const row of STATE.renderedRows) reuse.set(row.c, row);
+    }
+    const next = [];
+    next.gen = STATE.renderGeneration;
+    const frag = document.createDocumentFragment();
+    let alt = recentFrom % 2 === 1;
+    for (let i = recentFrom; i < to; i++) {
+      const c = STATE.comments[i];
+      let row = reuse.get(c);
+      if (row) setRowAlt(row, alt);
+      else row = {c, el: renderComment(c, alt), alt};
+      next.push(row);
+      frag.appendChild(row.el);
+      alt = !alt;
+    }
+    STATE.renderedRows = next;
+    box.replaceChildren(frag);
+  }
+
+  function rgbaForSplitColor(opacity) {
     const color = /^#[0-9a-fA-F]{6}$/.test(String(STATE.splitColor || '')) ? STATE.splitColor : '#563e76';
     const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
-    overlay.querySelectorAll('.tcs-msg').forEach((msg) => {
-      if (msg.classList.contains('tcs-alt') && enabled) {
-        // Use an inline declaration so the dynamically-created chat rows
-        // cannot fall back to the stylesheet's fixed purple opacity.
-        msg.style.setProperty('background-color', `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${purpleAlpha})`, '');
-      } else {
-        // Clearing the inline value makes non-purple rows completely clear.
-        msg.style.removeProperty('background-color');
-      }
-    });
+    return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(0.28 * opacity).toFixed(3)})`;
+  }
+
+  // The alternating row background is a single generated CSS rule instead of
+  // an inline style on every row, so rendering never has to touch old rows
+  // and changing the color/opacity is O(1). The rule is only active while the
+  // overlay has the tcs-purple-messages class.
+  function applyPurpleMessageOpacity(_overlay, opacity = Math.max(0, Math.min(1, STATE.opacity / 100))) {
+    let style = document.getElementById('tcs-dynamic-style');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'tcs-dynamic-style';
+      (document.head || document.documentElement).appendChild(style);
+    }
+    const css = `#tcs-overlay.tcs-purple-messages .tcs-msg.tcs-alt{background-color:${rgbaForSplitColor(opacity)}}`;
+    if (style.textContent !== css) style.textContent = css;
   }
 
   function renderComment(c, alternate = false) {
     const div = document.createElement('div');
-    const isAlternate = alternate && STATE.purpleMessages;
-    div.className = `tcs-msg${isAlternate ? ' tcs-alt' : ''}`;
-    // Purple background is applied after the complete chat DOM is created
-    // so toggling/rerendering cannot leave stale inline styles behind.
+    div.className = alternate ? 'tcs-msg tcs-alt' : 'tcs-msg';
+    rowComment.set(div, c);
 
+    // Click and hover title for the timestamp are handled by delegated
+    // listeners on #tcs-chat (see bindChatDelegates).
     const tm = document.createElement('span');
     tm.className = 'tcs-time';
     tm.textContent = `[${formatTime(c.t, true)}]`;
-    tm.title = tr('timeJumpTitle', {time: formatTime(Math.max(0, c.t - STATE.offset), true)});
-    tm.addEventListener('click', () => seekToChatTime(c.t));
     div.appendChild(tm);
 
     const user = document.createElement('span');
@@ -1745,15 +1840,7 @@ function getSavedOffsetFromText(text) {
       if (start > cursor) renderThirdPartyText(parent, source.slice(cursor, start));
       const text = source.slice(start, end);
       if (id) {
-        const img = document.createElement('img');
-        img.className = 'tcs-emote';
-        img.alt = text;
-        img.title = text;
-        img.src = `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/dark/2.0`;
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.onerror = () => { img.replaceWith(document.createTextNode(text)); };
-        parent.appendChild(img);
+        appendEmote(parent, twitchEmoteUrl(id), text, text, false);
       } else if (text) {
         renderThirdPartyText(parent, text);
       }
@@ -1762,48 +1849,99 @@ function getSavedOffsetFromText(text) {
     if (cursor < source.length) renderThirdPartyText(parent, source.slice(cursor));
   }
 
+  // Emotes are displayed at ~1.55em (≈22 CSS px). Loading the 3x/4x assets
+  // (~112–128 px) makes every animated frame 9–16× more expensive to decode,
+  // so pick the smallest size that is still sharp on this screen.
+  const EMOTE_HIDPI = (window.devicePixelRatio || 1) > 1.4;
+
+  function twitchEmoteUrl(id) {
+    return `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/dark/${EMOTE_HIDPI ? '2.0' : '1.0'}`;
+  }
+
+  // URLs that failed once are rendered as text from then on instead of
+  // issuing another request for every repeated use of the same emote.
+  const failedEmoteUrls = new Set();
+
+  function appendEmote(parent, url, code, title, external) {
+    if (!url || failedEmoteUrls.has(url)) {
+      parent.appendChild(document.createTextNode(code));
+      return;
+    }
+    const img = document.createElement('img');
+    img.className = external ? 'tcs-emote tcs-ext-emote' : 'tcs-emote';
+    img.alt = code;
+    img.title = title;
+    img.decoding = 'async';
+    img.src = url;
+    parent.appendChild(img);
+  }
+
+  const EXT_EMOTE_TRAILING = '.,!?;:';
+
+  // Find the longest emote code at the start of a whitespace-delimited word
+  // that is followed by the end of the word or by trailing punctuation. This
+  // matches the behavior of the old giant alternation regex, but costs one
+  // Map lookup per word instead of scanning thousands of alternatives.
+  function matchExtEmote(map, word) {
+    if (map.has(word)) return word;
+    for (let j = word.length - 1; j > 0; j--) {
+      if (EXT_EMOTE_TRAILING.indexOf(word[j]) !== -1) {
+        const prefix = word.slice(0, j);
+        if (map.has(prefix)) return prefix;
+      }
+    }
+    return '';
+  }
+
   function renderThirdPartyText(parent, text) {
     const source = safeText(text);
-    if (!STATE.extEmotesReady || !STATE.extEmotes.size) {
+    if (!source) return;
+    const map = STATE.extEmotes;
+    if (!STATE.extEmotesReady || !map.size) {
       parent.appendChild(document.createTextNode(source));
       return;
     }
-    const regex = STATE.extEmoteRegex || buildExtEmoteRegex();
-    if (!regex) {
-      parent.appendChild(document.createTextNode(source));
-      return;
-    }
+    const words = /\S+/g;
     let last = 0;
     let match;
-    while ((match = regex.exec(source))) {
-      const matchStart = match.index;
-      const leading = match[1] || '';
-      const code = match[2] || match[0];
-      const codeStart = matchStart + leading.length;
-      const emote = STATE.extEmotes.get(code) || STATE.extEmotes.get(code.replace(/^:/, '').replace(/:$/, ''));
-      if (!emote) continue;
+    while ((match = words.exec(source))) {
+      const code = matchExtEmote(map, match[0]);
+      if (!code) continue;
+      const emote = map.get(code);
+      const codeStart = match.index;
       if (codeStart > last) parent.appendChild(document.createTextNode(source.slice(last, codeStart)));
-      const img = document.createElement('img');
-      img.className = 'tcs-emote tcs-ext-emote';
-      img.alt = code;
-      img.title = `${code} (${emote.provider})`;
-      img.src = emote.url;
-      img.loading = 'eager';
-      img.decoding = 'async';
-      img.onerror = () => { img.replaceWith(document.createTextNode(code)); };
-      parent.appendChild(img);
+      appendEmote(parent, emote.url, code, `${code} (${emote.provider})`, true);
       last = codeStart + code.length;
     }
-    if (last < source.length) parent.appendChild(document.createTextNode(source.slice(last)));
+    if (last === 0) parent.appendChild(document.createTextNode(source));
+    else if (last < source.length) parent.appendChild(document.createTextNode(source.slice(last)));
   }
 
-  function buildExtEmoteRegex() {
-    const keys = [...STATE.extEmotes.keys()].filter(Boolean).sort((a,b) => b.length - a.length).map(escapeRegex);
-    if (!keys.length) return null;
-    return new RegExp(`(^|\\s)(${keys.join('|')})(?=$|\\s|[.,!?;:])`, 'g');
+  // Delegated handlers for every chat row: one listener each instead of a
+  // closure per timestamp and per emote image.
+  function bindChatDelegates(box) {
+    if (!box || box.__tcsDelegates) return;
+    box.__tcsDelegates = true;
+    box.addEventListener('click', (e) => {
+      const tm = e.target.closest?.('.tcs-time');
+      if (!tm) return;
+      const c = rowComment.get(tm.parentElement);
+      if (c) seekToChatTime(c.t);
+    });
+    box.addEventListener('mouseover', (e) => {
+      const tm = e.target.closest?.('.tcs-time');
+      if (!tm) return;
+      const c = rowComment.get(tm.parentElement);
+      if (c) tm.title = tr('timeJumpTitle', {time: formatTime(Math.max(0, c.t - STATE.offset), true)});
+    }, {passive: true});
+    // 'error' does not bubble, so listen in the capture phase.
+    box.addEventListener('error', (e) => {
+      const img = e.target;
+      if (!(img instanceof HTMLImageElement) || !img.classList.contains('tcs-emote')) return;
+      failedEmoteUrls.add(img.src);
+      img.replaceWith(document.createTextNode(img.alt));
+    }, true);
   }
-
-  function escapeRegex(s) { return safeText(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
   function addExtEmote(map, code, url, provider) {
     const name = safeText(code).trim();
@@ -1834,11 +1972,16 @@ function getSavedOffsetFromText(text) {
     ];
     await Promise.allSettled(tasks);
     STATE.extEmotes = map;
-    STATE.extEmoteRegex = buildExtEmoteRegex();
     STATE.extEmotesReady = true;
     STATE.extEmotesLoading = false;
-    const count = [...map.keys()].filter((k, i, arr) => arr.indexOf(k.replace(/^:/, '').replace(/:$/, '')) === i).length;
+    // Same number as before (keys that are already in canonical form), but
+    // computed in O(n) instead of an O(n²) indexOf filter that could stall on
+    // channels with large 7TV sets.
+    let count = 0;
+    for (const k of map.keys()) if (k === k.replace(/^:/, '').replace(/:$/, '')) count++;
     setStatus('emotesFoundStatus', {count: localizedNumber(STATE.comments.length), length: formatTime(STATE.comments[STATE.comments.length - 1].t), emotes: localizedNumber(Math.max(0, Math.floor(count / 2)))});
+    // Row content depends on the emote map, so existing rows must be rebuilt.
+    invalidateRenderedRows();
     render(true);
   }
 
@@ -1855,10 +1998,10 @@ function getSavedOffsetFromText(text) {
         fetchJson(`https://api.betterttv.net/3/cached/users/twitch/${encodeURIComponent(channelId)}`)
       ]);
       for (const e of Array.isArray(global) ? global : []) {
-        addExtEmote(map, e.code, `https://cdn.betterttv.net/emote/${encodeURIComponent(e.id)}/3x`, 'BTTV');
+        addExtEmote(map, e.code, `https://cdn.betterttv.net/emote/${encodeURIComponent(e.id)}/${EMOTE_HIDPI ? '2x' : '1x'}`, 'BTTV');
       }
       for (const e of [...(channel?.channelEmotes || []), ...(channel?.sharedEmotes || [])]) {
-        addExtEmote(map, e.code, `https://cdn.betterttv.net/emote/${encodeURIComponent(e.id)}/3x`, 'BTTV');
+        addExtEmote(map, e.code, `https://cdn.betterttv.net/emote/${encodeURIComponent(e.id)}/${EMOTE_HIDPI ? '2x' : '1x'}`, 'BTTV');
       }
     } catch (err) {
       console.debug('BTTV unavailable:', err);
@@ -1868,10 +2011,10 @@ function getSavedOffsetFromText(text) {
   function collectFFZSet(map, set) {
     for (const e of set?.emoticons || []) {
       const urls = e.urls || {};
-      const url = urls['2'] || urls['1'] || urls['4'];
+      const url = EMOTE_HIDPI ? (urls['2'] || urls['1'] || urls['4']) : (urls['1'] || urls['2'] || urls['4']);
       if (url) addExtEmote(map, e.name, normalizeProtocol(url), 'FFZ');
       const animated = e.animated || {};
-      const animatedUrl = animated['2'] || animated['1'] || animated['4'];
+      const animatedUrl = EMOTE_HIDPI ? (animated['2'] || animated['1'] || animated['4']) : (animated['1'] || animated['2'] || animated['4']);
       if (animatedUrl) addExtEmote(map, e.name, normalizeProtocol(animatedUrl), 'FFZ');
     }
   }
@@ -1907,7 +2050,7 @@ function getSavedOffsetFromText(text) {
   }
 
   function sevenTVUrl(id) {
-    return id ? `https://cdn.7tv.app/emote/${encodeURIComponent(id)}/3x.webp` : '';
+    return id ? `https://cdn.7tv.app/emote/${encodeURIComponent(id)}/${EMOTE_HIDPI ? '2x' : '1x'}.webp` : '';
   }
 
   function normalizeProtocol(url) {
